@@ -19,6 +19,7 @@ export default function AppLayout() {
         <nav className="app-nav" aria-label="Main">
           <Link to="/">Tickets</Link>
           <Link to="/tickets/new">New Ticket</Link>
+          <Link to="/assistant">Assistant</Link>
         </nav>
       </header>
       <main className="app-main">

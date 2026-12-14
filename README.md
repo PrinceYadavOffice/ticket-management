@@ -95,6 +95,48 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
 ---
 
+## AI Support Assistant (C2)
+
+A chatbot at **http://localhost:5173/assistant** that answers policy questions from the
+knowledge pack (RAG), reads and changes tickets through an MCP server, remembers
+earlier chats, and asks before changing anything. Design notes: [ai-assistant-notes.md](ai-assistant-notes.md).
+
+### Setup (once)
+
+1. Create a free key at https://aistudio.google.com/apikey
+2. Copy `.env.example` to `.env` in the repository root and set `GEMINI_API_KEY=...` (never commit `.env`).
+3. From `src/backend` with venv active:
+
+```bash
+pip install -r requirements.txt
+alembic upgrade head              # adds chat_sessions / chat_messages
+python -m app.scripts.seed
+python -m app.assistant.rag       # embeds the knowledge pack into data/chroma (one-time)
+```
+
+Then start backend and frontend as usual and open the **Assistant** tab.
+
+### Try the 12 assessment scenarios with the real model
+
+```bash
+python -m app.scripts.assistant_demo     # backend must be running
+```
+
+### Tests (no API key needed, no API calls)
+
+```bash
+pytest ../../tests/assistant -q
+```
+
+| Setting (.env) | Default | Meaning |
+|----------------|---------|---------|
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Chat model |
+| `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | Embedding model |
+| `RAG_MIN_SCORE` | `0.62` | Below this similarity a passage is treated as "not found" |
+| `RAG_TOP_K` | `4` | Passages given to the model |
+
+---
+
 ## Frontend Setup
 
 ```bash

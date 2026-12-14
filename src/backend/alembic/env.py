@@ -9,7 +9,7 @@ from app.core.config import settings
 from app.core.database import Base
 
 # Import models for Alembic autogenerate
-from app.models import Comment, Ticket, User  # noqa: F401
+from app.models import ChatMessage, ChatSession, Comment, Ticket, User  # noqa: F401
 
 config = context.config
 config.set_main_option("sqlalchemy.url", settings.database_url)
