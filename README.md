@@ -6,6 +6,197 @@ A full-stack support ticket application with comments, backend-enforced status w
 
 ---
 
+## Quick Start (how to run the project)
+
+All paths are from the repository root. Details for each step are in the sections below.
+
+### First time only
+
+**1. Create `.env`** in the repository root and add your Gemini key
+(free key: https://aistudio.google.com/apikey). The key is only needed for the Assistant tab.
+
+```bash
+cp .env.example .env
+```
+
+Then edit `.env` and set `GEMINI_API_KEY=your-key`.
+
+**2. Set up the backend** (Python 3.10+):
+
+```bash
+cd src/backend
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/alembic upgrade head            # create the database tables
+.venv/bin/python -m app.scripts.seed      # add sample users and tickets
+.venv/bin/python -m app.assistant.rag     # index the knowledge pack (needs the key)
+```
+
+**3. Set up the frontend** (Node 18+):
+
+```bash
+cd src/frontend
+npm install
+```
+
+### Every time: start the two servers
+
+Terminal 1 (backend):
+
+```bash
+cd src/backend
+.venv/bin/uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Terminal 2 (frontend):
+
+```bash
+cd src/frontend
+npm run dev
+```
+
+### Open
+
+| What | URL |
+|------|-----|
+| App (ticket list) | http://localhost:5173 |
+| AI Assistant chat | http://localhost:5173/assistant |
+| API docs | http://localhost:8000/docs |
+
+Pick a user in the **Acting as** dropdown (top right), then use the app. In the Assistant
+tab try: *"What is your SLA policy?"* or *"Show my recent tickets"*.
+
+### Common mistakes
+
+| Problem | Cause | Fix |
+|---------|-------|-----|
+| `No module named 'app'` | Command was run outside `src/backend`, or with the system Python | `cd src/backend` and use `.venv/bin/python ...` |
+| Assistant says "temporarily unavailable" | `GEMINI_API_KEY` missing, or backend started before `.env` was created | Set the key in `.env`, then restart the backend |
+| "Address already in use" | A server is already running on port 8000 or 5173 | Use the running one, or stop it first |
+| Empty user dropdown | Backend not running, or seed step skipped | Start the backend; run the seed command |
+
+---
+
+## Architecture
+
+### System diagram
+
+Each box holds a different kind of data, and they are kept separate on purpose:
+policies in Chroma, live tickets in SQLite, chat history in its own tables.
+
+```mermaid
+flowchart TB
+    User["User in browser"]
+
+    subgraph FE["Frontend: React + Vite, port 5173"]
+        Pages["Ticket pages"]
+        Chat["Assistant chat page"]
+    end
+
+    subgraph BE["Backend: FastAPI, port 8000"]
+        TicketAPI["Ticket REST API"]
+        ChatAPI["Chat API: POST /api/assistant/chat"]
+        Agent["Agent: LangGraph workflow"]
+        RAG["RAG search"]
+        Memory["Conversation memory"]
+        Client["MCP client"]
+    end
+
+    subgraph MCPBox["MCP server: separate process, one per user"]
+        Tools["5 ticket tools"]
+        Policy["Access check + status rules"]
+    end
+
+    Gemini["Gemini API: chat and embeddings"]
+    Chroma[("Chroma: knowledge pack vectors")]
+    Tickets[("SQLite: users, tickets, comments")]
+    ChatDB[("SQLite: chat sessions and messages")]
+
+    User --> Pages
+    User --> Chat
+    Pages -->|"X-User-Id"| TicketAPI
+    Chat -->|"X-User-Id"| ChatAPI
+    TicketAPI --> Tickets
+    ChatAPI --> Agent
+    Agent <-->|"prompt, tool choice"| Gemini
+    Agent --> RAG
+    Agent --> Memory
+    Agent --> Client
+    RAG -->|"embed the question"| Gemini
+    RAG --> Chroma
+    Memory --> ChatDB
+    Client -->|"stdio"| Tools
+    Tools --> Policy
+    Policy --> Tickets
+```
+
+| Part | Job | Example |
+|------|-----|---------|
+| RAG | Answers from the static knowledge pack | "What is the SLA policy?" |
+| MCP server | Reads and changes live tickets, checks access | "What is the status of ticket #8?" |
+| Memory | Remembers this chat and earlier chats | "Any update on my refund?" |
+| Agent | Decides which of the above a message needs | Policy question goes to RAG, ticket question goes to a tool |
+
+### Chat flow: what happens to one message
+
+```mermaid
+flowchart TD
+    Start(["User sends a message"]) --> Who["Backend reads X-User-Id and loads the user"]
+    Who --> Load["Load memory: recent messages, summary, notes from earlier chats"]
+    Load --> Spawn["Start the MCP server locked to this user"]
+    Spawn --> Pending{"Is a change waiting for confirmation?"}
+
+    Pending -->|"Yes, user said yes"| Execute["Code runs the tool with confirmed = true"]
+    Pending -->|"Yes, user said no"| Cancel["Reply: cancelled, nothing changed"]
+    Pending -->|"No, or user said something else"| LLM["Gemini reads the message and decides"]
+
+    LLM -->|"Needs a policy answer"| KB["search_knowledge_base"]
+    LLM -->|"Needs ticket data"| Read["get_ticket_details or search_tickets"]
+    LLM -->|"Wants to change a ticket"| Write["create_ticket, add_ticket_comment or update_ticket_status"]
+    LLM -->|"Missing details"| Ask["Reply: asks the user a question"]
+    LLM -->|"Has enough to answer"| Answer["Reply: final answer"]
+
+    KB --> Score{"Any passage above the similarity cut-off?"}
+    Score -->|"Yes"| Passages["Return passages and source file"]
+    Score -->|"No"| NotFound["Return found = false"]
+    Passages --> LLM
+    NotFound --> LLM
+
+    Read --> Access{"Is this user allowed to see the ticket?"}
+    Access -->|"Yes"| Live["Return live data from the database"]
+    Access -->|"No"| Denied["Return not accessible"]
+    Live --> LLM
+    Denied --> LLM
+
+    Write --> Valid{"Access, input and status rules OK?"}
+    Valid -->|"No"| Rejected["Return the error, nothing saved"]
+    Rejected --> LLM
+    Valid -->|"Yes"| Preview["Preview only, nothing saved yet"]
+    Preview --> Card["Reply: please confirm, with summary and possible duplicates"]
+
+    Execute --> Result{"Did the tool confirm success?"}
+    Result -->|"Yes"| Done["Reply: Done, built from the tool result"]
+    Result -->|"No"| Failed["Reply: could not complete, nothing claimed"]
+
+    Cancel --> Save
+    Ask --> Save
+    Answer --> Save
+    Card --> Save
+    Done --> Save
+    Failed --> Save
+    Save["Save the reply to memory, summarise old messages if the chat is long"] --> End(["Reply shown to the user"])
+```
+
+Three rules this flow guarantees:
+
+1. **The model never picks the user.** The MCP server is started for one user, so asking for someone else's ticket returns "not accessible".
+2. **The model never saves a change by itself.** It can only produce a preview; code sends the real change after the user says yes.
+3. **"Done" is never invented.** That reply is built from the tool result, so if the tool fails, the user is told it failed.
+
+Gemini can loop through the tool steps up to 6 times in one message (for example: search tickets, then read one of them). If Gemini itself is unreachable, the reply is "temporarily unavailable, nothing was changed".
+
+---
+
 ## Features (Core — implemented)
 
 | Area | Capabilities |
