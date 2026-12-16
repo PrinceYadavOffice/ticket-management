@@ -97,17 +97,17 @@ flowchart TB
         TicketAPI["Ticket REST API"]
         ChatAPI["Chat API: POST /api/assistant/chat"]
         Agent["Agent: LangGraph workflow"]
-        RAG["RAG search"]
-        Memory["Conversation memory"]
-        Client["MCP client"]
+        RAG["RAG search: top 4 passages, cut-off 0.62"]
+        Memory["Conversation memory: messages + summary"]
+        Client["MCP client: official mcp SDK"]
     end
 
-    subgraph MCPBox["MCP server: separate process, one per user"]
+    subgraph MCPBox["MCP server support-tickets: our own, stdio, one process per user"]
         Tools["5 ticket tools"]
         Policy["Access check + status rules"]
     end
 
-    Gemini["Gemini API: chat and embeddings"]
+    Gemini["Gemini API: gemini-3.5-flash-lite for chat, gemini-embedding-001 for embeddings"]
     Chroma[("Chroma: knowledge pack vectors")]
     Tickets[("SQLite: users, tickets, comments")]
     ChatDB[("SQLite: chat sessions and messages")]
@@ -130,12 +130,84 @@ flowchart TB
     Policy --> Tickets
 ```
 
-| Part | Job | Example |
-|------|-----|---------|
-| RAG | Answers from the static knowledge pack | "What is the SLA policy?" |
-| MCP server | Reads and changes live tickets, checks access | "What is the status of ticket #8?" |
-| Memory | Remembers this chat and earlier chats | "Any update on my refund?" |
-| Agent | Decides which of the above a message needs | Policy question goes to RAG, ticket question goes to a tool |
+| Part | Technology | Job | Example |
+|------|------------|-----|---------|
+| LLM | Gemini `gemini-3.5-flash-lite` (Google AI Studio key) | Understands the message, picks the next step | Any message |
+| Embeddings | Gemini `gemini-embedding-001` | Turns text into numbers for searching | Indexing and every policy question |
+| RAG | Chroma vector store in `data/chroma` | Answers from the static knowledge pack | "What is the SLA policy?" |
+| MCP server | Official Python `mcp` SDK, server name `support-tickets`, stdio transport | Reads and changes live tickets, checks access | "What is the status of ticket #8?" |
+| Memory | SQLite tables `chat_sessions`, `chat_messages` | Remembers this chat and earlier chats | "Any update on my refund?" |
+| Agent | LangGraph | Decides which of the above a message needs | Policy question goes to RAG, ticket question goes to a tool |
+
+The MCP server is written in this project (`src/backend/app/assistant/mcp_server.py`); it is not a third-party server. Its tools:
+
+| Tool | Type | Example request |
+|------|------|-----------------|
+| `get_ticket_details(ticket_id)` | Read | "Status of ticket #8?" |
+| `search_tickets(query, status, created_by_me)` | Read | "Show my recent tickets" |
+| `create_ticket(title, description, priority)` | Write, needs confirmation | "Create a ticket for a login error" |
+| `add_ticket_comment(ticket_id, comment)` | Write, needs confirmation | "Add a comment to #8" |
+| `update_ticket_status(ticket_id, status)` | Write, needs confirmation | "Cancel ticket #10" |
+
+The agent also has one local tool, `search_knowledge_base(query)`, which is the RAG search (not part of the MCP server).
+
+### Query sequence: who talks to whom
+
+Example: Alice asks "What is the status of ticket #8?"
+
+```mermaid
+sequenceDiagram
+    actor U as User (Alice)
+    participant FE as React chat page
+    participant API as FastAPI chat API
+    participant AG as LangGraph agent
+    participant LLM as Gemini
+    participant MCP as MCP server (stdio)
+    participant DB as SQLite
+
+    U->>FE: Types the question
+    FE->>API: POST /api/assistant/chat with X-User-Id = 1
+    API->>DB: Load Alice and her chat memory
+    API->>MCP: Start server with MCP_ACTING_USER_ID = 1
+    API->>AG: Run the workflow
+    AG->>LLM: System prompt + memory + question + tool list
+    LLM-->>AG: Call get_ticket_details(8)
+    AG->>MCP: get_ticket_details(8)
+    MCP->>DB: Is Alice allowed? Read ticket 8
+    DB-->>MCP: Ticket row
+    MCP-->>AG: Open, High, assigned to Bob
+    AG->>LLM: Here is the tool result
+    LLM-->>AG: Final answer text
+    AG-->>API: Reply + tools used
+    API->>DB: Save question and reply to chat memory
+    API-->>FE: Reply JSON
+    FE-->>U: Shows the answer
+```
+
+For a policy question the middle part changes: Gemini calls `search_knowledge_base`, the backend embeds the question with Gemini, Chroma returns the best passages, and Gemini answers from them.
+
+For a change (create, comment, status) there are two rounds:
+
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant AG as LangGraph agent
+    participant LLM as Gemini
+    participant MCP as MCP server
+    participant DB as SQLite
+
+    U->>AG: Create a ticket, login shows error 500, High
+    AG->>LLM: Message + tool list
+    LLM-->>AG: Call create_ticket(title, description, priority)
+    AG->>MCP: create_ticket without the confirmed flag
+    MCP-->>AG: Preview + possible duplicates, nothing saved
+    AG-->>U: Please confirm (fixed text written by code)
+    U->>AG: yes
+    AG->>MCP: create_ticket with confirmed = true (Gemini is not involved)
+    MCP->>DB: Insert the ticket
+    MCP-->>AG: Created, ticket id 7
+    AG-->>U: Done. Ticket 7 was created
+```
 
 ### Chat flow: what happens to one message
 
