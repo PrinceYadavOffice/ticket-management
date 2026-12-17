@@ -6,6 +6,269 @@ A full-stack support ticket application with comments, backend-enforced status w
 
 ---
 
+## Quick Start (how to run the project)
+
+All paths are from the repository root. Details for each step are in the sections below.
+
+### First time only
+
+**1. Create `.env`** in the repository root and add your Gemini key
+(free key: https://aistudio.google.com/apikey). The key is only needed for the Assistant tab.
+
+```bash
+cp .env.example .env
+```
+
+Then edit `.env` and set `GEMINI_API_KEY=your-key`.
+
+**2. Set up the backend** (Python 3.10+):
+
+```bash
+cd src/backend
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/alembic upgrade head            # create the database tables
+.venv/bin/python -m app.scripts.seed      # add sample users and tickets
+.venv/bin/python -m app.assistant.rag     # index the knowledge pack (needs the key)
+```
+
+**3. Set up the frontend** (Node 18+):
+
+```bash
+cd src/frontend
+npm install
+```
+
+### Every time: start the two servers
+
+Terminal 1 (backend):
+
+```bash
+cd src/backend
+.venv/bin/uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Terminal 2 (frontend):
+
+```bash
+cd src/frontend
+npm run dev
+```
+
+### Open
+
+| What | URL |
+|------|-----|
+| App (ticket list) | http://localhost:5173 |
+| AI Assistant chat | http://localhost:5173/assistant |
+| API docs | http://localhost:8000/docs |
+
+Pick a user in the **Acting as** dropdown (top right), then use the app. In the Assistant
+tab try: *"What is your SLA policy?"* or *"Show my recent tickets"*.
+
+### Common mistakes
+
+| Problem | Cause | Fix |
+|---------|-------|-----|
+| `No module named 'app'` | Command was run outside `src/backend`, or with the system Python | `cd src/backend` and use `.venv/bin/python ...` |
+| Assistant says "temporarily unavailable" | `GEMINI_API_KEY` missing, or backend started before `.env` was created | Set the key in `.env`, then restart the backend |
+| "Address already in use" | A server is already running on port 8000 or 5173 | Use the running one, or stop it first |
+| Empty user dropdown | Backend not running, or seed step skipped | Start the backend; run the seed command |
+
+---
+
+## Architecture
+
+### System diagram
+
+Each box holds a different kind of data, and they are kept separate on purpose:
+policies in Chroma, live tickets in SQLite, chat history in its own tables.
+
+```mermaid
+flowchart TB
+    User["User in browser"]
+
+    subgraph FE["Frontend: React + Vite, port 5173"]
+        Pages["Ticket pages"]
+        Chat["Assistant chat page"]
+    end
+
+    subgraph BE["Backend: FastAPI, port 8000"]
+        TicketAPI["Ticket REST API"]
+        ChatAPI["Chat API: POST /api/assistant/chat"]
+        Agent["Agent: LangGraph workflow"]
+        RAG["RAG search: top 4 passages, cut-off 0.62"]
+        Memory["Conversation memory: messages + summary"]
+        Client["MCP client: official mcp SDK"]
+    end
+
+    subgraph MCPBox["MCP server support-tickets: our own, stdio, one process per user"]
+        Tools["5 ticket tools"]
+        Policy["Access check + status rules"]
+    end
+
+    Gemini["Gemini API: gemini-3.5-flash-lite for chat, gemini-embedding-001 for embeddings"]
+    Chroma[("Chroma: knowledge pack vectors")]
+    Tickets[("SQLite: users, tickets, comments")]
+    ChatDB[("SQLite: chat sessions and messages")]
+
+    User --> Pages
+    User --> Chat
+    Pages -->|"X-User-Id"| TicketAPI
+    Chat -->|"X-User-Id"| ChatAPI
+    TicketAPI --> Tickets
+    ChatAPI --> Agent
+    Agent <-->|"prompt, tool choice"| Gemini
+    Agent --> RAG
+    Agent --> Memory
+    Agent --> Client
+    RAG -->|"embed the question"| Gemini
+    RAG --> Chroma
+    Memory --> ChatDB
+    Client -->|"stdio"| Tools
+    Tools --> Policy
+    Policy --> Tickets
+```
+
+| Part | Technology | Job | Example |
+|------|------------|-----|---------|
+| LLM | Gemini `gemini-3.5-flash-lite` (Google AI Studio key) | Understands the message, picks the next step | Any message |
+| Embeddings | Gemini `gemini-embedding-001` | Turns text into numbers for searching | Indexing and every policy question |
+| RAG | Chroma vector store in `data/chroma` | Answers from the static knowledge pack | "What is the SLA policy?" |
+| MCP server | Official Python `mcp` SDK, server name `support-tickets`, stdio transport | Reads and changes live tickets, checks access | "What is the status of ticket #8?" |
+| Memory | SQLite tables `chat_sessions`, `chat_messages` | Remembers this chat and earlier chats | "Any update on my refund?" |
+| Agent | LangGraph | Decides which of the above a message needs | Policy question goes to RAG, ticket question goes to a tool |
+
+The MCP server is written in this project (`src/backend/app/assistant/mcp_server.py`); it is not a third-party server. Its tools:
+
+| Tool | Type | Example request |
+|------|------|-----------------|
+| `get_ticket_details(ticket_id)` | Read | "Status of ticket #8?" |
+| `search_tickets(query, status, created_by_me)` | Read | "Show my recent tickets" |
+| `create_ticket(title, description, priority)` | Write, needs confirmation | "Create a ticket for a login error" |
+| `add_ticket_comment(ticket_id, comment)` | Write, needs confirmation | "Add a comment to #8" |
+| `update_ticket_status(ticket_id, status)` | Write, needs confirmation | "Cancel ticket #10" |
+
+The agent also has one local tool, `search_knowledge_base(query)`, which is the RAG search (not part of the MCP server).
+
+### Query sequence: who talks to whom
+
+Example: Alice asks "What is the status of ticket #8?"
+
+```mermaid
+sequenceDiagram
+    actor U as User (Alice)
+    participant FE as React chat page
+    participant API as FastAPI chat API
+    participant AG as LangGraph agent
+    participant LLM as Gemini
+    participant MCP as MCP server (stdio)
+    participant DB as SQLite
+
+    U->>FE: Types the question
+    FE->>API: POST /api/assistant/chat with X-User-Id = 1
+    API->>DB: Load Alice and her chat memory
+    API->>MCP: Start server with MCP_ACTING_USER_ID = 1
+    API->>AG: Run the workflow
+    AG->>LLM: System prompt + memory + question + tool list
+    LLM-->>AG: Call get_ticket_details(8)
+    AG->>MCP: get_ticket_details(8)
+    MCP->>DB: Is Alice allowed? Read ticket 8
+    DB-->>MCP: Ticket row
+    MCP-->>AG: Open, High, assigned to Bob
+    AG->>LLM: Here is the tool result
+    LLM-->>AG: Final answer text
+    AG-->>API: Reply + tools used
+    API->>DB: Save question and reply to chat memory
+    API-->>FE: Reply JSON
+    FE-->>U: Shows the answer
+```
+
+For a policy question the middle part changes: Gemini calls `search_knowledge_base`, the backend embeds the question with Gemini, Chroma returns the best passages, and Gemini answers from them.
+
+For a change (create, comment, status) there are two rounds:
+
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant AG as LangGraph agent
+    participant LLM as Gemini
+    participant MCP as MCP server
+    participant DB as SQLite
+
+    U->>AG: Create a ticket, login shows error 500, High
+    AG->>LLM: Message + tool list
+    LLM-->>AG: Call create_ticket(title, description, priority)
+    AG->>MCP: create_ticket without the confirmed flag
+    MCP-->>AG: Preview + possible duplicates, nothing saved
+    AG-->>U: Please confirm (fixed text written by code)
+    U->>AG: yes
+    AG->>MCP: create_ticket with confirmed = true (Gemini is not involved)
+    MCP->>DB: Insert the ticket
+    MCP-->>AG: Created, ticket id 7
+    AG-->>U: Done. Ticket 7 was created
+```
+
+### Chat flow: what happens to one message
+
+```mermaid
+flowchart TD
+    Start(["User sends a message"]) --> Who["Backend reads X-User-Id and loads the user"]
+    Who --> Load["Load memory: recent messages, summary, notes from earlier chats"]
+    Load --> Spawn["Start the MCP server locked to this user"]
+    Spawn --> Pending{"Is a change waiting for confirmation?"}
+
+    Pending -->|"Yes, user said yes"| Execute["Code runs the tool with confirmed = true"]
+    Pending -->|"Yes, user said no"| Cancel["Reply: cancelled, nothing changed"]
+    Pending -->|"No, or user said something else"| LLM["Gemini reads the message and decides"]
+
+    LLM -->|"Needs a policy answer"| KB["search_knowledge_base"]
+    LLM -->|"Needs ticket data"| Read["get_ticket_details or search_tickets"]
+    LLM -->|"Wants to change a ticket"| Write["create_ticket, add_ticket_comment or update_ticket_status"]
+    LLM -->|"Missing details"| Ask["Reply: asks the user a question"]
+    LLM -->|"Has enough to answer"| Answer["Reply: final answer"]
+
+    KB --> Score{"Any passage above the similarity cut-off?"}
+    Score -->|"Yes"| Passages["Return passages and source file"]
+    Score -->|"No"| NotFound["Return found = false"]
+    Passages --> LLM
+    NotFound --> LLM
+
+    Read --> Access{"Is this user allowed to see the ticket?"}
+    Access -->|"Yes"| Live["Return live data from the database"]
+    Access -->|"No"| Denied["Return not accessible"]
+    Live --> LLM
+    Denied --> LLM
+
+    Write --> Valid{"Access, input and status rules OK?"}
+    Valid -->|"No"| Rejected["Return the error, nothing saved"]
+    Rejected --> LLM
+    Valid -->|"Yes"| Preview["Preview only, nothing saved yet"]
+    Preview --> Card["Reply: please confirm, with summary and possible duplicates"]
+
+    Execute --> Result{"Did the tool confirm success?"}
+    Result -->|"Yes"| Done["Reply: Done, built from the tool result"]
+    Result -->|"No"| Failed["Reply: could not complete, nothing claimed"]
+
+    Cancel --> Save
+    Ask --> Save
+    Answer --> Save
+    Card --> Save
+    Done --> Save
+    Failed --> Save
+    Save["Save the reply to memory, summarise old messages if the chat is long"] --> End(["Reply shown to the user"])
+```
+
+Three rules this flow guarantees:
+
+1. **The model never picks the user.** The MCP server is started for one user, so asking for someone else's ticket returns "not accessible".
+2. **The model never saves a change by itself.** It can only produce a preview; code sends the real change after the user says yes.
+3. **"Done" is never invented.** That reply is built from the tool result, so if the tool fails, the user is told it failed.
+
+Gemini can loop through the tool steps up to 6 times in one message (for example: search tickets, then read one of them). If Gemini itself is unreachable, the reply is "temporarily unavailable, nothing was changed".
+
+---
+
 ## Features (Core — implemented)
 
 | Area | Capabilities |
@@ -92,6 +355,48 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 
 - Health: http://localhost:8000/health  
 - OpenAPI docs: http://localhost:8000/docs  
+
+---
+
+## AI Support Assistant (C2)
+
+A chatbot at **http://localhost:5173/assistant** that answers policy questions from the
+knowledge pack (RAG), reads and changes tickets through an MCP server, remembers
+earlier chats, and asks before changing anything. Design notes: [ai-assistant-notes.md](ai-assistant-notes.md).
+
+### Setup (once)
+
+1. Create a free key at https://aistudio.google.com/apikey
+2. Copy `.env.example` to `.env` in the repository root and set `GEMINI_API_KEY=...` (never commit `.env`).
+3. From `src/backend` with venv active:
+
+```bash
+pip install -r requirements.txt
+alembic upgrade head              # adds chat_sessions / chat_messages
+python -m app.scripts.seed
+python -m app.assistant.rag       # embeds the knowledge pack into data/chroma (one-time)
+```
+
+Then start backend and frontend as usual and open the **Assistant** tab.
+
+### Try the 12 assessment scenarios with the real model
+
+```bash
+python -m app.scripts.assistant_demo     # backend must be running
+```
+
+### Tests (no API key needed, no API calls)
+
+```bash
+pytest ../../tests/assistant -q
+```
+
+| Setting (.env) | Default | Meaning |
+|----------------|---------|---------|
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Chat model |
+| `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | Embedding model |
+| `RAG_MIN_SCORE` | `0.62` | Below this similarity a passage is treated as "not found" |
+| `RAG_TOP_K` | `4` | Passages given to the model |
 
 ---
 
